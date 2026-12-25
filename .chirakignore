@@ -1,0 +1,67 @@
+# Vendored and third-party libraries
+third_party/
+
+# Documentation, static site, changelog, and examples
+docs/
+site/
+examples/
+CHANGELOG
+
+# Benchmarks, evaluations, corpora, fixtures, and offline tooling
+bench/
+eval/
+tools/
+configs/
+tests/fixtures/
+tests/convert/
+tests/release/
+tests/pods/
+
+# Deployment, sweep, and platform-specific helper scripts
+scripts/pods/
+scripts/sweeps/
+scripts/multi-gpu-testing/
+scripts/standalone-windows/
+scripts/sm80-probe/
+
+# CI, packaging, container, kernel module, and auxiliary config
+.github/
+.codex/
+docker/
+kernel/
+Dockerfile
+compose.yaml
+.dockerignore
+flake.nix
+flake.lock
+vcpkg.json
+build_only.bat
+build_merge.bat
+
+# Large generated / static data tables and media assets
+src/runtime/engine/device_profiles.json
+*.svg
+*.png
+*.jpg
+*.jpeg
+*.webp
+*.pdf
+*.mp4
+
+# Build outputs, caches, and model artifacts
+build/
+build-*/
+cmake-build-*/
+dist/
+out/
+models/
+.cache/
+__pycache__/
+*.pyc
+*.o
+*.a
+*.so
+*.ninfer
+*.gguf
+*.safetensors
+*.bin
