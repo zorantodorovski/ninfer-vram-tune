@@ -181,7 +181,8 @@ struct Core {
     static constexpr int kHeadRows = 8192;
     DeviceBuffer handle_workspace, scratch, logits, tokens, position, streams, indices, scores, top;
     DeviceBuffer router, weights, branch, routing;
-    int index_rows = 0;
+    int index_rows      = 0;
+    int kept_index_rows = 0;
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
     std::unique_ptr<ExpertDelivery> delivery;
     // Expert parallelism: device r serves experts [ranges[r].first, ranges[r].second) of every MoE
@@ -282,12 +283,14 @@ struct Core {
     // enough for decoding and verification; a prompt call of more tokens borrows its residual rows
     // and, past kept_tokens, the workspace of its chunk from the cache (borrow(), give_back()), so
     // that the cache keeps that memory while the sequences decode. A fixed cache leaves all of them
-    // in the workspace. `span_rows` and `prompt_scratch`: the borrowed memory of the call that runs.
+    // in the workspace. `span_rows`, `prompt_scratch` and `prompt_scores`: the borrowed memory of
+    // the call that runs.
     static constexpr std::uint32_t kKeptTokens = 16;
     std::uint32_t kept_tokens                  = 0;
     bool borrows                               = false;
     float* span_rows                           = nullptr;
     B* prompt_scratch                          = nullptr;
+    unsigned* prompt_scores                    = nullptr;
     // One verification is live until commit. Its sequences use disjoint ranges, in input
     // order, for all but their last states (which are already in recurrence).
     DeviceBuffer verification_trail;
@@ -529,8 +532,10 @@ struct Core {
         }
         memory.kv_grows = growing;
         kv_backed       = kv_fixed;
-        const std::size_t n    = options.prefill_chunk;
-        auto reserve           = [&](DeviceBuffer& block, std::size_t bytes) {
+        const std::size_t n = options.prefill_chunk;
+        kept_tokens         = growing ? std::min<std::uint32_t>(std::uint32_t(n), kKeptTokens)
+                                      : std::uint32_t(n);
+        auto reserve        = [&](DeviceBuffer& block, std::size_t bytes) {
             block = DeviceBuffer(bytes);
             memory.workspace_bytes += bytes;
         };
@@ -565,9 +570,9 @@ struct Core {
         reserve(indices, n * routes * sizeof(int));
         reserve(weights, n * routes * sizeof(float));
         if (options.max_context > index_top) {
-            index_rows = kernels::index_rows(options.max_context, n);
-            reserve(scores, index_rows * std::size_t(kernels::index_stride(options.max_context)) *
-                                sizeof(unsigned));
+            index_rows      = kernels::index_rows(options.max_context, n);
+            kept_index_rows = growing ? std::min<int>(index_rows, int(kept_tokens)) : index_rows;
+            reserve(scores, score_bytes(kept_index_rows));
             reserve(top, n * index_top * sizeof(int));
         }
         if (sealed_kv) {
@@ -588,8 +593,6 @@ struct Core {
             sealed_space = std::make_unique<WorkspaceArena>(space);
             memory.workspace_bytes += space;
         }
-        kept_tokens = growing ? std::min<std::uint32_t>(std::uint32_t(n), kKeptTokens)
-                              : std::uint32_t(n);
         reserve(scratch, scratch_bytes(kept_tokens));
         reserve(routing, grouping_bytes(int(n), routes));
         list_residents();
@@ -1096,7 +1099,8 @@ struct Core {
         ahead->launch(spans, stream);
     }
 
-    static constexpr std::size_t span_row = 3 * hidden * sizeof(float); // a token's residual
+    static constexpr std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
+    static constexpr std::size_t span_row = aligned(3 * hidden * sizeof(float)); // a token's residual
 
     // The most chunks (kSpanChunks, 4 or 2, within the context) whose residual rows fit beside two
     // whole-layer banks: beside an automatic expert cache in an eighth of its memory, which the
@@ -1132,15 +1136,29 @@ struct Core {
     // routed MLP workspaces of a call of `tokens`. Reuse starts at a stream boundary. The mixer
     // rounds its projections' tokens up to whole spans.
     std::size_t scratch_bytes(std::size_t tokens) const {
-        return tokens * (3 * hidden + latent + routes * (width + latent)) * sizeof(B) +
-               kernels::span_workspace_bytes<G>(1);
+        return aligned(tokens * (3 * hidden + latent + routes * (width + latent)) * sizeof(B) +
+                       kernels::span_workspace_bytes<G>(1));
     }
 
-    // What a prompt call of `n` tokens borrows: its residual rows and, for a chunk wider than
-    // kept_tokens, the chunk's workspace after them.
+    std::size_t score_bytes(int rows) const {
+        return std::size_t(rows) * std::size_t(kernels::index_stride(options.max_context)) *
+               sizeof(unsigned);
+    }
+
+    // Whether the prompt chunk needs the full score rows beside the retained narrow-call rows.
+    bool borrows_scores(std::uint32_t chunk) const {
+        return growing && options.max_context > index_top &&
+               chunk > std::uint32_t(kept_index_rows);
+    }
+
+    // What a prompt call of `n` tokens borrows: its residual rows, for a chunk wider than
+    // kept_tokens its workspace after them, and, for a chunk wider than kept_index_rows, the full
+    // score rows. Every slice starts on a 256-byte boundary.
     std::size_t borrowed_bytes(std::uint32_t n) const {
         const std::uint32_t chunk = std::min(n, options.prefill_chunk);
-        return std::size_t(n) * span_row + (chunk > kept_tokens ? scratch_bytes(chunk) : 0);
+        return aligned(std::size_t(n) * span_row) +
+               (chunk > kept_tokens ? scratch_bytes(chunk) : 0) +
+               (borrows_scores(chunk) ? aligned(score_bytes(index_rows)) : 0);
     }
 
     // Before a prompt call of `n` tokens, beside an elastic expert cache: its borrowed_bytes(), the
@@ -1176,6 +1194,7 @@ struct Core {
         ~Loan() {
             core.span_rows      = nullptr;
             core.prompt_scratch = nullptr;
+            core.prompt_scores  = nullptr;
             try {
                 core.give_back(borrowed);
             } catch (...) {} // a failed wait, under the error that ends the call
@@ -1198,7 +1217,6 @@ struct Core {
     }
 
     // A peer's pair buffers for a call of `n` tokens: the pairs' IDs, up products and grouping.
-    static std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
     std::size_t peer_bytes(int n) const {
         const std::size_t pairs = std::size_t(n) * routes;
         return aligned(pairs * sizeof(int)) + aligned(pairs * width * sizeof(B)) +
@@ -1773,8 +1791,9 @@ struct Core {
             linear(l.idx_q, y, a.idx_q, index_q, hidden, n);
         }
         a.out    = tmp;
-        a.scores = static_cast<unsigned*>(scores.p);
+        a.scores = prompt_scores ? prompt_scores : static_cast<unsigned*>(scores.p);
         a.top    = static_cast<int*>(top.p);
+        const int score_rows = prompt_scores ? index_rows : kept_index_rows;
         tmp += attention_width * n;
         // The partial results of a few tokens; a wide call leaves none.
         auto* results =
@@ -1791,10 +1810,10 @@ struct Core {
                     static_cast<int*>(counts.p), static_cast<int*>(list_positions.p)};
                 kernels::attend_sealed<G>(rows, layer_cache(*part.sequence, l.state),
                                           sealed_view(*part.sequence, l.state, m), at, limit,
-                                          index_rows, lists, *sealed_space, m, stream);
+                                          score_rows, lists, *sealed_space, m, stream);
             } else {
                 kernels::attend<G>(rows, layer_cache(*part.sequence, l.state), at, limit,
-                                   index_rows, results, m, stream);
+                                   score_rows, results, m, stream);
             }
         });
         linear(l.out, a.out, y, hidden, attention_width, n);
@@ -2484,16 +2503,27 @@ struct Core {
             seq.next_image == seq.items.size()) {
             (seq.steered ? graphs[slot].steered : graphs[slot].plain)[n - 1].launch(stream);
         } else {
-            span_rows = static_cast<float*>(borrowed.p);
-            if (borrowed.p && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
-                prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.p) +
-                                                      std::size_t(n) * span_row);
+            span_rows      = static_cast<float*>(borrowed.p);
+            prompt_scratch = nullptr;
+            prompt_scores  = nullptr;
+            if (borrowed.p) {
+                auto* at           = static_cast<std::byte*>(borrowed.p);
+                const int chunk    = std::min(n, int(options.prefill_chunk));
+                const std::size_t rows = aligned(std::size_t(n) * span_row);
+                if (chunk > int(kept_tokens)) {
+                    prompt_scratch = reinterpret_cast<B*>(at + rows);
+                }
+                if (borrows_scores(std::uint32_t(chunk))) {
+                    prompt_scores = reinterpret_cast<unsigned*>(
+                        at + rows + (chunk > int(kept_tokens) ? scratch_bytes(chunk) : 0));
+                }
             }
             run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
                 int(seq.position) + n, int(rows), int(first));
-            span_rows      = nullptr;
-            prompt_scratch = nullptr;
         }
+        span_rows      = nullptr;
+        prompt_scratch = nullptr;
+        prompt_scores  = nullptr;
         give_back(borrowed);
         sealed_by(seq, seq.position, std::uint32_t(n));
         seq.position += std::uint32_t(input.size());
