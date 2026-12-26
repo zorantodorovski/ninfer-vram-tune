@@ -1,4 +1,5 @@
 #include "models/mistral5/executor.h"
+#include "models/mistral5/executor_state.h"
 
 #include "core/decode_graph.h"
 #include "models/weight_read_ahead.h"
@@ -65,44 +66,6 @@ struct Blas {
     Blas& operator=(const Blas&) = delete;
 };
 
-// A sequence's attention caches, each layer's rows for every position of the context: owned whole,
-// or, beside an elastic expert cache, a growable region whose rows are backed only as far as the
-// sequence has reached (Core::back), so that the expert cache holds the rest of the device until
-// then.
-struct Caches {
-    DeviceBuffer owned;
-    GrowableRegion region;
-    void* p = nullptr;
-    std::size_t bytes = 0;
-    std::uint32_t backed = 0; // positions backed in every layer
-};
-
-struct Sequence {
-    std::uint32_t position{};
-    std::uint32_t proposed{};
-    std::size_t trail_offset{};
-    Caches kv;
-    DeviceBuffer recurrence, checkpoint, image;
-    // Banned words (Options::holds): the state after the first `held_at` tokens, where a hold
-    // began; hold_wanted, the position whose state the round that commit() keeps is to leave there.
-    DeviceBuffer held;
-    std::optional<std::uint32_t> held_at, hold_wanted;
-    // A sealed cache's edge store, Core::edge_slot a layer, the checkpoint's and, with holds, the
-    // one where the hold began. Pages [1, sealed) of every target layer are sealed, and pages
-    // [1, checkpoint_sealed) of the checkpoint's.
-    DeviceBuffer edges, checkpoint_edges, held_edges;
-    std::uint32_t sealed = 0, checkpoint_sealed = 0;
-    std::vector<qwen3_5::VisionItem> items;
-    std::vector<std::shared_ptr<const qwen3_5::PreparedMediaPayload>> payloads;
-    std::size_t next_image = 0;
-    bool encoded           = false;
-    std::optional<CudaEventTimer> vision_timer;
-    double prior_vision_ms = 0;
-    bool timed             = false;
-    bool steered           = false; // a nonzero scale of Executor::set_lora
-    std::array<std::uint64_t, 2> lora{};
-};
-
 // A recurrent layer's state and convolution history in a sequence's recurrence buffer.
 template <class G>
 constexpr std::size_t stride_of =
@@ -110,7 +73,7 @@ constexpr std::size_t stride_of =
 
 // One geometry's executor (weights.h): Nano's or Flash's widths, fixed at compile time.
 template <class G>
-struct Core {
+struct Core : CacheLayout {
     static constexpr int hidden = G::hidden, latent = G::latent, width = G::width, heads = G::heads;
     // A GDP layer's projections, an attention layer's query and output width, its indexer's
     // query rows.
@@ -118,12 +81,9 @@ struct Core {
                          gdp_beta = 3 * heads, gdp_out = heads * value,
                          attention_width = G::query_heads * 256, index_q = G::index_heads * 128;
     static constexpr std::size_t state_stride = stride_of<G>;
-    const Model& model;
     DeviceContext& device;
-    Options options;
     // Routed experts a token: the trained ten, or --experts-per-token's.
     const int routes = options.experts_per_token ? int(options.experts_per_token) : selected;
-    cudaStream_t stream;
     bool tensor_cores;
     bool fp16; // wide calls on FP16 tensor cores (Volta, Turing)
     Memory memory;
@@ -303,9 +263,6 @@ struct Core {
     // positions each; a sequence's edge store holds each layer's first page and its last three. A
     // call of more than kSealedKVStoreColumns tokens seals the pages it completes; the pages a
     // narrower one completes are sealed before a later call reads past them (back()).
-    bool sealed_kv = false;
-    std::uint32_t context_rows = 0;  // a plane's positions: max_context, to whole pages if sealed
-    std::size_t key_row = 0, value_row = 0, edge_slot = 0; // a position's, a layer's edge store
     DeviceBuffer page_table, masks, counts, list_positions, key_window, value_window;
     DeviceBuffer branch_edges; // a sequence's edge store before its branches
     std::unique_ptr<WorkspaceArena> sealed_space;
@@ -330,51 +287,6 @@ struct Core {
     std::size_t logit_row_bytes() const { return std::size_t(vocab) * sizeof(B); }
 
     void* logits_address() const { return growing ? logits_region.data() : logits.p; }
-
-    // The target layers keep their caches in the rows of --kv-dtype (kv_rows.h); the MTP layer,
-    // whose keys and values are not rounded, in BF16 rows after them.
-    KvForm form(int state) const {
-        return model.mtp && state == model.mtp->layer.state ? KvForm::Bf16 : options.kv_form;
-    }
-    std::size_t row_bytes(int state) const {
-        return row_layout(form(state)).bytes +
-               (form(state) == KvForm::Index ? key_row + value_row : 0);
-    }
-    // Calls fn(offset, bytes) for each plane of layer `state`'s cache: its offset in the layer's
-    // and the bytes a position takes, of the rows and of a sealed layer's pages of keys and values.
-    template <class Fn>
-    void each_plane(int state, Fn&& fn) const {
-        if (form(state) != KvForm::Index) {
-            fn(std::size_t(0), row_bytes(state));
-            return;
-        }
-        constexpr std::size_t index = row_layout(KvForm::Index).bytes;
-        fn(std::size_t(0), index);
-        fn(index * context_rows, key_row);
-        fn((index + key_row) * context_rows, value_row);
-    }
-    // The bytes of a sequence's edge stores of the sealed layers.
-    std::size_t edge_bytes() const {
-        std::size_t bytes = 0;
-        for (int i = 0; i < model.attention; ++i) {
-            if (form(i) == KvForm::Index) { bytes += edge_slot; }
-        }
-        return bytes;
-    }
-    // The bytes of a position in the caches of the layers before `state`, of all of them by default.
-    std::size_t position_bytes(int state = -1) const {
-        std::size_t bytes = 0;
-        for (int i = 0; i < (state < 0 ? model.attention : state); ++i) { bytes += row_bytes(i); }
-        return bytes;
-    }
-    // The whole blocks of positions an image at `position` starts with.
-    std::uint32_t image_blocks(std::uint32_t position) const {
-        return options.image_blocks ? whole_image_blocks(position) : 0;
-    }
-
-    void* layer_cache(const Sequence& s, int state) const {
-        return static_cast<std::byte*>(s.kv.p) + position_bytes(state) * context_rows;
-    }
 
     // A sealed layer's pages and edge store of `s` for a call of n tokens.
     PagedKVLayerView sealed_view(const Sequence& s, int state, int n) const {
@@ -433,26 +345,14 @@ struct Core {
         s.sealed = std::max(s.sealed, s.position / kPagedKVPageSize);
     }
 
-    // After a call of n positions of `s` from `first`: the pages its chunks of more than
-    // kSealedKVStoreColumns tokens sealed, each the pages it completed.
-    void sealed_by(Sequence& s, std::uint32_t first, std::uint32_t n) {
-        if (!sealed_kv || !n) { return; }
-        const std::uint32_t chunk = std::min(n, options.prefill_chunk);
-        const std::uint32_t last  = (n - 1) / chunk * chunk;
-        if (n - last > std::uint32_t(kSealedKVStoreColumns)) {
-            s.sealed = (first + n) / kPagedKVPageSize;
-        } else if (last) {
-            s.sealed = std::max(s.sealed, (first + last) / kPagedKVPageSize);
-        }
-    }
-
     B* last_hidden(Sequence& s) const {
         return reinterpret_cast<B*>(static_cast<std::byte*>(s.recurrence.p) +
                                     model.recurrent * state_stride);
     }
 
     Core(const Model& m, DeviceContext& context, Options opt)
-        : model(m), device(context), options(std::move(opt)), stream(context.entry().stream),
+        : CacheLayout(m, std::move(opt), context.entry().stream),
+          device(context),
           tensor_cores(device.entry().compute_capability() >= 80),
           fp16(!tensor_cores && kernels::fp16_products()),
           growing(!m.banks.empty() && !options.expert_cache_bytes && !options.kv_page_budget_bytes &&
