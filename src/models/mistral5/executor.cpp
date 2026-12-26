@@ -180,6 +180,10 @@ struct Core {
     // gives the products of the BF16 one.
     static constexpr int kHeadRows = 8192;
     DeviceBuffer handle_workspace, scratch, logits, tokens, position, streams, indices, scores, top;
+    // Growing mode reserves the full logits address space here but backs only the rows in use.
+    // Fixed mode keeps the original owning DeviceBuffer allocation above.
+    GrowableRegion logits_region;
+    std::uint32_t logits_backed = 0; // rows whose prefix has been mapped, a high-water mark
     DeviceBuffer router, weights, branch, routing;
     int index_rows      = 0;
     int kept_index_rows = 0;
@@ -322,6 +326,10 @@ struct Core {
     std::size_t recurrent_bytes() const {
         return state_stride * model.recurrent + (model.mtp ? hidden * sizeof(B) : 0);
     }
+
+    std::size_t logit_row_bytes() const { return std::size_t(vocab) * sizeof(B); }
+
+    void* logits_address() const { return growing ? logits_region.data() : logits.p; }
 
     // The target layers keep their caches in the rows of --kv-dtype (kv_rows.h); the MTP layer,
     // whose keys and values are not rounded, in BF16 rows after them.
@@ -563,7 +571,20 @@ struct Core {
             reserve(q8_fixup, ops::gguf::matrix_fixup_capacity_bytes());
         }
         reserve(branch, recurrent_bytes());
-        reserve(logits, std::size_t(Executor::kMaxLogitRows) * vocab * sizeof(B));
+        if (growing) {
+            logits_region = GrowableRegion(std::size_t(Executor::kMaxLogitRows) * vocab * sizeof(B),
+                                           {.device = device.rank(0).device});
+            const std::uint32_t rows =
+                std::min<std::uint32_t>(Executor::kMaxLogitRows,
+                                        std::max<std::uint32_t>(
+                                            8U, options.sequences *
+                                                    (std::max(options.lookup_tokens,
+                                                              options.mtp_tokens) +
+                                                     1)));
+            back_logits(rows);
+        } else {
+            reserve(logits, std::size_t(Executor::kMaxLogitRows) * vocab * sizeof(B));
+        }
         // A call's first positions, or those of every draft step of several sequences (propose()).
         reserve(position, std::max(kSpanChunks, options.mtp_tokens * draft_rows()) * sizeof(int));
         reserve(router, n * experts * sizeof(float));
@@ -908,6 +929,46 @@ struct Core {
         }
         for (const Sequence& s : sequences) { bytes += s.kv.region.mapped_bytes(); }
         kv_backed.store(bytes, std::memory_order_relaxed);
+    }
+
+    // Back the prefix of logits needed by a call. The reservation and its virtual base never move;
+    // only whole granules become resident. The high-water check keeps ordinary decode a no-op,
+    // and mapped bytes, rather than the virtual reservation, are included in workspace_bytes.
+    // Outside capture, the expert cache supplies memory just as it does for the KV caches.
+    void back_logits(std::uint32_t rows) {
+        if (!growing || rows == 0) { return; }
+        if (rows > Executor::kMaxLogitRows) {
+            throw std::invalid_argument("Invalid Mistral 5 logit rows");
+        }
+        if (rows <= logits_backed) { return; }
+        const std::size_t bytes = logit_row_bytes() * rows;
+        if (logits_region.mapped(0, bytes)) {
+            logits_backed = rows;
+            return;
+        }
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+        if (capture == cudaStreamCaptureStatusActive) {
+            throw std::logic_error("Mistral 5: logits must be backed before CUDA Graph capture");
+        }
+        const std::size_t before = logits_region.mapped_bytes();
+        const std::size_t need   = logits_region.unmapped_bytes(0, bytes);
+        const auto apply         = [&] { return logits_region.map(0, bytes, stream); };
+        if (need && delivery) {
+            const std::uint64_t keep = launch_reserve();
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            if (free < need + keep) { (void)delivery->shrink_cache(need + keep - free); }
+        }
+        while (!apply()) {
+            if (!delivery ||
+                delivery->shrink_cache(std::max(need, std::size_t(64) << 20)) == 0) {
+                throw DeviceMemoryExhausted("Mistral 5: no device memory left to back " +
+                                            std::to_string(rows) + " logit rows");
+            }
+        }
+        memory.workspace_bytes += logits_region.mapped_bytes() - before;
+        logits_backed = rows;
     }
 
     // Before a call that writes or reads positions of `s` below `end`: every layer's rows are
@@ -2125,6 +2186,7 @@ struct Core {
     // Draft step j of the sequences of `parts`, a row each, whose positions, tokens and
     // probabilities are in row j of their cells; `limit` is the longest context after it.
     void draft_step(Parts parts, int j, int limit) {
+        back_logits(static_cast<std::uint32_t>(parts.size()));
         const int n               = int(parts.size());
         const auto& d   = *model.mtp;
         const auto& l   = d.layer;
@@ -2176,13 +2238,13 @@ struct Core {
             routed_experts(l, down, x, routed, tmp, n);
         }
         kernels::residual_norm<G>(sum, y, routed, d.norm, nullptr, state, n, stream);
-        Tensor head(logits.p, DType::BF16, {vocab, n});
+        Tensor head(logits_address(), DType::BF16, {vocab, n});
         if (d.head) {
             auto scope = head_space->scope();
             ops::linear(Tensor(state, DType::BF16, {hidden, n}), *d.head, head,
                         ops::LinearPolicy::AllowA8, *head_space, stream);
         } else {
-            linear(model.head, state, logits.p, vocab, hidden, n);
+            linear(model.head, state, logits_address(), vocab, hidden, n);
         }
         Tensor token(ids + n, DType::I32, {n}),
             logprob(static_cast<float*>(draft_probs.p) + j * n, DType::FP32, {n});
@@ -2193,6 +2255,7 @@ struct Core {
     // `steps` drafts of each of up to draft_rows() sequences and their probabilities, a sequence's
     // side by side.
     void propose(Indices slots, Tokens anchors, int steps, int* result, float* confidence) {
+        back_logits(static_cast<std::uint32_t>(slots.size()));
         const int n = int(slots.size());
         std::array<Part, kernels::projection_tokens> parts;
         std::vector<int> at(std::size_t(steps) * n);
@@ -2274,6 +2337,7 @@ struct Core {
     // `n` tokens that end at position `limit`; the last `rows` of them leave logits from `first`.
     // Images arrive one chunk at a time (inject()).
     void run(Parts parts, int n, int limit, int rows, int first) {
+        if (rows) { back_logits(static_cast<std::uint32_t>(first + rows)); }
         const int chunk = std::min(n, int(options.prefill_chunk));
         auto* residual  = span_rows ? span_rows : static_cast<float*>(streams.p);
         auto* ids       = static_cast<int*>(tokens.p);
@@ -2401,7 +2465,7 @@ struct Core {
             }
             if (kept) {
                 linear(model.head, x + (outputs - kept) * hidden,
-                       static_cast<B*>(logits.p) + first * vocab, vocab, hidden, kept);
+                       static_cast<B*>(logits_address()) + first * vocab, vocab, hidden, kept);
             }
         }
         if (pending.connection) { connect(residual, {}, n); }
@@ -2466,6 +2530,7 @@ struct Core {
             std::any_of(input.begin(), input.end(), [](int id) { return id < 0 || id >= vocab; })) {
             throw std::invalid_argument("Invalid Mistral 5 token, context or logit range");
         }
+        if (rows) { back_logits(first + rows); }
         back(seq, seq.position + std::uint32_t(input.size()));
         DeviceBuffer borrowed;
         Loan loan{*this, borrowed};
@@ -2566,6 +2631,7 @@ struct Core {
                 std::any_of(ids.begin(), ids.end(), [](int id) { return id < 0 || id >= vocab; })) {
                 throw std::invalid_argument("Invalid Mistral 5 token or logit range");
             }
+            back_logits(static_cast<std::uint32_t>(row + n));
             CUDA_CHECK(cudaMemcpyAsync(tokens.p, ids.data(), ids.size_bytes(),
                                        cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), count * sizeof(int),
@@ -2804,6 +2870,9 @@ void Executor::warm_up() {
         p.load_prompt_kernels();
         for (std::uint32_t i = 0; i < options().sequences; ++i) { reset(i); }
         if (options().cuda_graphs) {
+            // Plain, draft and pair captures use at most kGraphTokens logit rows. Back them before
+            // capture so replay never needs to map or shrink the expert cache on the capture stream.
+            p.back_logits(Run::kGraphTokens);
             CUDA_CHECK(ninfer::wait_for_stream(p.stream));
             const auto record = [&](auto&& body) {
                 DecodeGraphDefinition definition;
@@ -2981,6 +3050,7 @@ void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std
 void Executor::score(std::uint32_t slot, Tokens input, std::size_t first, const LogitRows& take) {
     score_chunks(input, std::min(kMaxLogitRows, options().prefill_chunk), {&take, first},
                  [&](Tokens part, std::uint32_t rows) {
+                     if (rows) { (*impl_)([&](auto& p) { p.back_logits(rows); }); }
                      forward(slot, part, rows);
                      return rows ? logits(rows) : Tensor{};
                  });
@@ -2999,6 +3069,7 @@ void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices length
         const auto sealed = s.sealed;
         std::uint32_t row = 0;
         for (auto n : lengths) {
+            p.back_logits(row + 1);
             p.step(slot, input.first(n), 1, row++);
             p.copy(p.branch, s.recurrence);
             if (p.sealed_kv) { p.copy(p.branch_edges, s.edges, s.edges.bytes); }
@@ -3020,6 +3091,7 @@ void Executor::forward_pieces(std::span<const Piece> pieces) {
         std::uint32_t row = 0;
         p.prompting       = true;
         for (const auto& piece : pieces) {
+            if (piece.logits) { p.back_logits(row + 1); }
             p.step(piece.sequence, piece.tokens, piece.logits ? 1 : 0, row);
             row += piece.logits;
         }
@@ -3037,8 +3109,10 @@ Tensor Executor::logits(std::uint32_t rows) const {
     if (!rows || rows > kMaxLogitRows) {
         throw std::invalid_argument("Invalid Mistral 5 logit rows");
     }
-    return (*impl_)(
-        [&](auto& p) { return Tensor(p.logits.p, DType::BF16, {vocab, int(rows)}); });
+    return (*impl_)([&](auto& p) {
+        p.back_logits(rows);
+        return Tensor(p.logits_address(), DType::BF16, {vocab, int(rows)});
+    });
 }
 
 void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::span<int> drafts,
