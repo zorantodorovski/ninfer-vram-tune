@@ -1106,7 +1106,7 @@ struct Core {
         const std::uint64_t bank = transfer_slot() * held, all = expert_slots() * held;
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        const std::uint64_t fixed = launch_reserve() + (growing ? kKvHeadroom : 0) +
+        const std::uint64_t fixed = unbacked() + launch_reserve() + (growing ? kKvHeadroom : 0) +
                                     chunk * span_row + 2 * bank +
                                     options.expert_cache_bytes.value_or(0);
         if (free <= fixed) { return chunk; }

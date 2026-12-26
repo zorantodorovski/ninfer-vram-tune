@@ -1,0 +1,5 @@
+bootstrap/
+venv/
+python/
+.uv-cache/
+__pycache__/
