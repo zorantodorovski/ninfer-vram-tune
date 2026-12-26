@@ -1074,8 +1074,10 @@ struct Core : CacheLayout {
         const std::uint64_t bank = transfer_slot() * held, all = expert_slots() * held;
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const std::uint64_t base_prompt =
+            growing ? borrowed_bytes(chunk) : std::uint64_t(chunk) * span_row;
         const std::uint64_t fixed = unbacked() + launch_reserve() + (growing ? kKvHeadroom : 0) +
-                                    chunk * span_row + 2 * bank +
+                                    base_prompt + 2 * bank +
                                     options.expert_cache_bytes.value_or(0);
         if (free <= fixed) { return chunk; }
         const std::uint64_t room = free - fixed, cache = options.expert_cache_bytes.value_or(room);
