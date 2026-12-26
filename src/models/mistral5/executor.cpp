@@ -283,7 +283,7 @@ struct Core {
     // and, past kept_tokens, the workspace of its chunk from the cache (borrow(), give_back()), so
     // that the cache keeps that memory while the sequences decode. A fixed cache leaves all of them
     // in the workspace. `span_rows` and `prompt_scratch`: the borrowed memory of the call that runs.
-    static constexpr std::uint32_t kKeptTokens = 2048;
+    static constexpr std::uint32_t kKeptTokens = 16;
     std::uint32_t kept_tokens                  = 0;
     bool borrows                               = false;
     float* span_rows                           = nullptr;
@@ -719,10 +719,13 @@ struct Core {
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
             const std::uint64_t keep = launch_reserve() + (growing ? kKvHeadroom : 0);
             // The widest prompt call borrows its memory from a cache that can give back every slot
-            // but the delivery's two transfer banks.
+            // but the delivery's transfer banks: one for a single chunk, two for a span.
             const std::uint64_t held = ranges.empty() ? experts : ranges[0].second;
-            const std::uint64_t lent =
-                borrows ? borrowed_bytes(span_tokens) + 2 * transfer_slot() * held : 0;
+            const std::uint64_t transfer_banks = span_tokens > n ? 2 : 1;
+            const std::uint64_t lent = borrows
+                                           ? borrowed_bytes(span_tokens) +
+                                                 transfer_banks * transfer_slot() * held
+                                           : 0;
             // Where the sequences' caches cannot all reach max_context, they share the room there
             // is, when it holds one sequence's whole context: the Engine core admits a request
             // when the rows of its prompt and output fit beside the running requests'.
@@ -2401,7 +2404,8 @@ struct Core {
                 cudaMemcpyAsync(position.p, &from, sizeof(int), cudaMemcpyHostToDevice, stream));
             run(std::array{Part{&sequences.front(), 0, n, {}}}, n, from + n, 1, 0);
         } else {
-            CUDA_CHECK(cudaMemsetAsync(scratch.p, 0, n * hidden * sizeof(B), stream));
+            const int rows = std::min(n, int(kept_tokens));
+            CUDA_CHECK(cudaMemsetAsync(scratch.p, 0, rows * hidden * sizeof(B), stream));
             auto* x = static_cast<B*>(scratch.p);
             // The first rows of a dense matrix. One in ggml blocks runs whole, so there it is a
             // matrix of that many rows.
@@ -2411,7 +2415,7 @@ struct Core {
                            return bool(l.compress);
                        })->compress;
             }
-            linear(*one, x, x + n * hidden, latent, hidden, n);
+            linear(*one, x, x + rows * hidden, latent, hidden, rows);
         }
     }
 
