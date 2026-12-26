@@ -1,4 +1,5 @@
 #include "models/mistral5/executor.h"
+#include "models/mistral5/executor_state.h"
 
 #include "core/decode_graph.h"
 #include "models/weight_read_ahead.h"
@@ -65,44 +66,6 @@ struct Blas {
     Blas& operator=(const Blas&) = delete;
 };
 
-// A sequence's attention caches, each layer's rows for every position of the context: owned whole,
-// or, beside an elastic expert cache, a growable region whose rows are backed only as far as the
-// sequence has reached (Core::back), so that the expert cache holds the rest of the device until
-// then.
-struct Caches {
-    DeviceBuffer owned;
-    GrowableRegion region;
-    void* p = nullptr;
-    std::size_t bytes = 0;
-    std::uint32_t backed = 0; // positions backed in every layer
-};
-
-struct Sequence {
-    std::uint32_t position{};
-    std::uint32_t proposed{};
-    std::size_t trail_offset{};
-    Caches kv;
-    DeviceBuffer recurrence, checkpoint, image;
-    // Banned words (Options::holds): the state after the first `held_at` tokens, where a hold
-    // began; hold_wanted, the position whose state the round that commit() keeps is to leave there.
-    DeviceBuffer held;
-    std::optional<std::uint32_t> held_at, hold_wanted;
-    // A sealed cache's edge store, Core::edge_slot a layer, the checkpoint's and, with holds, the
-    // one where the hold began. Pages [1, sealed) of every target layer are sealed, and pages
-    // [1, checkpoint_sealed) of the checkpoint's.
-    DeviceBuffer edges, checkpoint_edges, held_edges;
-    std::uint32_t sealed = 0, checkpoint_sealed = 0;
-    std::vector<qwen3_5::VisionItem> items;
-    std::vector<std::shared_ptr<const qwen3_5::PreparedMediaPayload>> payloads;
-    std::size_t next_image = 0;
-    bool encoded           = false;
-    std::optional<CudaEventTimer> vision_timer;
-    double prior_vision_ms = 0;
-    bool timed             = false;
-    bool steered           = false; // a nonzero scale of Executor::set_lora
-    std::array<std::uint64_t, 2> lora{};
-};
-
 // A recurrent layer's state and convolution history in a sequence's recurrence buffer.
 template <class G>
 constexpr std::size_t stride_of =
@@ -110,7 +73,7 @@ constexpr std::size_t stride_of =
 
 // One geometry's executor (weights.h): Nano's or Flash's widths, fixed at compile time.
 template <class G>
-struct Core {
+struct Core : CacheLayout {
     static constexpr int hidden = G::hidden, latent = G::latent, width = G::width, heads = G::heads;
     // A GDP layer's projections, an attention layer's query and output width, its indexer's
     // query rows.
@@ -118,12 +81,9 @@ struct Core {
                          gdp_beta = 3 * heads, gdp_out = heads * value,
                          attention_width = G::query_heads * 256, index_q = G::index_heads * 128;
     static constexpr std::size_t state_stride = stride_of<G>;
-    const Model& model;
     DeviceContext& device;
-    Options options;
     // Routed experts a token: the trained ten, or --experts-per-token's.
     const int routes = options.experts_per_token ? int(options.experts_per_token) : selected;
-    cudaStream_t stream;
     bool tensor_cores;
     bool fp16; // wide calls on FP16 tensor cores (Volta, Turing)
     Memory memory;
@@ -180,8 +140,13 @@ struct Core {
     // gives the products of the BF16 one.
     static constexpr int kHeadRows = 8192;
     DeviceBuffer handle_workspace, scratch, logits, tokens, position, streams, indices, scores, top;
+    // Growing mode reserves the full logits address space here but backs only the rows in use.
+    // Fixed mode keeps the original owning DeviceBuffer allocation above.
+    GrowableRegion logits_region;
+    std::uint32_t logits_backed = 0; // rows whose prefix has been mapped, a high-water mark
     DeviceBuffer router, weights, branch, routing;
-    int index_rows = 0;
+    int index_rows      = 0;
+    int kept_index_rows = 0;
     std::unique_ptr<CpuExperts> cpu_experts; // outlives `delivery`, whose service calls it
     std::unique_ptr<ExpertDelivery> delivery;
     // Expert parallelism: device r serves experts [ranges[r].first, ranges[r].second) of every MoE
@@ -282,12 +247,14 @@ struct Core {
     // enough for decoding and verification; a prompt call of more tokens borrows its residual rows
     // and, past kept_tokens, the workspace of its chunk from the cache (borrow(), give_back()), so
     // that the cache keeps that memory while the sequences decode. A fixed cache leaves all of them
-    // in the workspace. `span_rows` and `prompt_scratch`: the borrowed memory of the call that runs.
-    static constexpr std::uint32_t kKeptTokens = 2048;
+    // in the workspace. `span_rows`, `prompt_scratch` and `prompt_scores`: the borrowed memory of
+    // the call that runs.
+    static constexpr std::uint32_t kKeptTokens = 16;
     std::uint32_t kept_tokens                  = 0;
     bool borrows                               = false;
     float* span_rows                           = nullptr;
     B* prompt_scratch                          = nullptr;
+    unsigned* prompt_scores                    = nullptr;
     // One verification is live until commit. Its sequences use disjoint ranges, in input
     // order, for all but their last states (which are already in recurrence).
     DeviceBuffer verification_trail;
@@ -296,9 +263,6 @@ struct Core {
     // positions each; a sequence's edge store holds each layer's first page and its last three. A
     // call of more than kSealedKVStoreColumns tokens seals the pages it completes; the pages a
     // narrower one completes are sealed before a later call reads past them (back()).
-    bool sealed_kv = false;
-    std::uint32_t context_rows = 0;  // a plane's positions: max_context, to whole pages if sealed
-    std::size_t key_row = 0, value_row = 0, edge_slot = 0; // a position's, a layer's edge store
     DeviceBuffer page_table, masks, counts, list_positions, key_window, value_window;
     DeviceBuffer branch_edges; // a sequence's edge store before its branches
     std::unique_ptr<WorkspaceArena> sealed_space;
@@ -320,50 +284,9 @@ struct Core {
         return state_stride * model.recurrent + (model.mtp ? hidden * sizeof(B) : 0);
     }
 
-    // The target layers keep their caches in the rows of --kv-dtype (kv_rows.h); the MTP layer,
-    // whose keys and values are not rounded, in BF16 rows after them.
-    KvForm form(int state) const {
-        return model.mtp && state == model.mtp->layer.state ? KvForm::Bf16 : options.kv_form;
-    }
-    std::size_t row_bytes(int state) const {
-        return row_layout(form(state)).bytes +
-               (form(state) == KvForm::Index ? key_row + value_row : 0);
-    }
-    // Calls fn(offset, bytes) for each plane of layer `state`'s cache: its offset in the layer's
-    // and the bytes a position takes, of the rows and of a sealed layer's pages of keys and values.
-    template <class Fn>
-    void each_plane(int state, Fn&& fn) const {
-        if (form(state) != KvForm::Index) {
-            fn(std::size_t(0), row_bytes(state));
-            return;
-        }
-        constexpr std::size_t index = row_layout(KvForm::Index).bytes;
-        fn(std::size_t(0), index);
-        fn(index * context_rows, key_row);
-        fn((index + key_row) * context_rows, value_row);
-    }
-    // The bytes of a sequence's edge stores of the sealed layers.
-    std::size_t edge_bytes() const {
-        std::size_t bytes = 0;
-        for (int i = 0; i < model.attention; ++i) {
-            if (form(i) == KvForm::Index) { bytes += edge_slot; }
-        }
-        return bytes;
-    }
-    // The bytes of a position in the caches of the layers before `state`, of all of them by default.
-    std::size_t position_bytes(int state = -1) const {
-        std::size_t bytes = 0;
-        for (int i = 0; i < (state < 0 ? model.attention : state); ++i) { bytes += row_bytes(i); }
-        return bytes;
-    }
-    // The whole blocks of positions an image at `position` starts with.
-    std::uint32_t image_blocks(std::uint32_t position) const {
-        return options.image_blocks ? whole_image_blocks(position) : 0;
-    }
+    std::size_t logit_row_bytes() const { return std::size_t(vocab) * sizeof(B); }
 
-    void* layer_cache(const Sequence& s, int state) const {
-        return static_cast<std::byte*>(s.kv.p) + position_bytes(state) * context_rows;
-    }
+    void* logits_address() const { return growing ? logits_region.data() : logits.p; }
 
     // A sealed layer's pages and edge store of `s` for a call of n tokens.
     PagedKVLayerView sealed_view(const Sequence& s, int state, int n) const {
@@ -422,26 +345,14 @@ struct Core {
         s.sealed = std::max(s.sealed, s.position / kPagedKVPageSize);
     }
 
-    // After a call of n positions of `s` from `first`: the pages its chunks of more than
-    // kSealedKVStoreColumns tokens sealed, each the pages it completed.
-    void sealed_by(Sequence& s, std::uint32_t first, std::uint32_t n) {
-        if (!sealed_kv || !n) { return; }
-        const std::uint32_t chunk = std::min(n, options.prefill_chunk);
-        const std::uint32_t last  = (n - 1) / chunk * chunk;
-        if (n - last > std::uint32_t(kSealedKVStoreColumns)) {
-            s.sealed = (first + n) / kPagedKVPageSize;
-        } else if (last) {
-            s.sealed = std::max(s.sealed, (first + last) / kPagedKVPageSize);
-        }
-    }
-
     B* last_hidden(Sequence& s) const {
         return reinterpret_cast<B*>(static_cast<std::byte*>(s.recurrence.p) +
                                     model.recurrent * state_stride);
     }
 
     Core(const Model& m, DeviceContext& context, Options opt)
-        : model(m), device(context), options(std::move(opt)), stream(context.entry().stream),
+        : CacheLayout(m, std::move(opt), context.entry().stream),
+          device(context),
           tensor_cores(device.entry().compute_capability() >= 80),
           fp16(!tensor_cores && kernels::fp16_products()),
           growing(!m.banks.empty() && !options.expert_cache_bytes && !options.kv_page_budget_bytes &&
@@ -529,8 +440,10 @@ struct Core {
         }
         memory.kv_grows = growing;
         kv_backed       = kv_fixed;
-        const std::size_t n    = options.prefill_chunk;
-        auto reserve           = [&](DeviceBuffer& block, std::size_t bytes) {
+        const std::size_t n = options.prefill_chunk;
+        kept_tokens         = growing ? std::min<std::uint32_t>(std::uint32_t(n), kKeptTokens)
+                                      : std::uint32_t(n);
+        auto reserve        = [&](DeviceBuffer& block, std::size_t bytes) {
             block = DeviceBuffer(bytes);
             memory.workspace_bytes += bytes;
         };
@@ -558,16 +471,29 @@ struct Core {
             reserve(q8_fixup, ops::gguf::matrix_fixup_capacity_bytes());
         }
         reserve(branch, recurrent_bytes());
-        reserve(logits, std::size_t(Executor::kMaxLogitRows) * vocab * sizeof(B));
+        if (growing) {
+            logits_region = GrowableRegion(std::size_t(Executor::kMaxLogitRows) * vocab * sizeof(B),
+                                           {.device = device.rank(0).device});
+            const std::uint32_t rows =
+                std::min<std::uint32_t>(Executor::kMaxLogitRows,
+                                        std::max<std::uint32_t>(
+                                            8U, options.sequences *
+                                                    (std::max(options.lookup_tokens,
+                                                              options.mtp_tokens) +
+                                                     1)));
+            back_logits(rows);
+        } else {
+            reserve(logits, std::size_t(Executor::kMaxLogitRows) * vocab * sizeof(B));
+        }
         // A call's first positions, or those of every draft step of several sequences (propose()).
         reserve(position, std::max(kSpanChunks, options.mtp_tokens * draft_rows()) * sizeof(int));
         reserve(router, n * experts * sizeof(float));
         reserve(indices, n * routes * sizeof(int));
         reserve(weights, n * routes * sizeof(float));
         if (options.max_context > index_top) {
-            index_rows = kernels::index_rows(options.max_context, n);
-            reserve(scores, index_rows * std::size_t(kernels::index_stride(options.max_context)) *
-                                sizeof(unsigned));
+            index_rows      = kernels::index_rows(options.max_context, n);
+            kept_index_rows = growing ? std::min<int>(index_rows, int(kept_tokens)) : index_rows;
+            reserve(scores, score_bytes(kept_index_rows));
             reserve(top, n * index_top * sizeof(int));
         }
         if (sealed_kv) {
@@ -588,8 +514,6 @@ struct Core {
             sealed_space = std::make_unique<WorkspaceArena>(space);
             memory.workspace_bytes += space;
         }
-        kept_tokens = growing ? std::min<std::uint32_t>(std::uint32_t(n), kKeptTokens)
-                              : std::uint32_t(n);
         reserve(scratch, scratch_bytes(kept_tokens));
         reserve(routing, grouping_bytes(int(n), routes));
         list_residents();
@@ -719,10 +643,13 @@ struct Core {
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
             const std::uint64_t keep = launch_reserve() + (growing ? kKvHeadroom : 0);
             // The widest prompt call borrows its memory from a cache that can give back every slot
-            // but the delivery's two transfer banks.
+            // but the delivery's transfer banks: one for a single chunk, two for a span.
             const std::uint64_t held = ranges.empty() ? experts : ranges[0].second;
-            const std::uint64_t lent =
-                borrows ? borrowed_bytes(span_tokens) + 2 * transfer_slot() * held : 0;
+            const std::uint64_t transfer_banks = span_tokens > n ? 2 : 1;
+            const std::uint64_t lent = borrows
+                                           ? borrowed_bytes(span_tokens) +
+                                                 transfer_banks * transfer_slot() * held
+                                           : 0;
             // Where the sequences' caches cannot all reach max_context, they share the room there
             // is, when it holds one sequence's whole context: the Engine core admits a request
             // when the rows of its prompt and output fit beside the running requests'.
@@ -902,6 +829,46 @@ struct Core {
         }
         for (const Sequence& s : sequences) { bytes += s.kv.region.mapped_bytes(); }
         kv_backed.store(bytes, std::memory_order_relaxed);
+    }
+
+    // Back the prefix of logits needed by a call. The reservation and its virtual base never move;
+    // only whole granules become resident. The high-water check keeps ordinary decode a no-op,
+    // and mapped bytes, rather than the virtual reservation, are included in workspace_bytes.
+    // Outside capture, the expert cache supplies memory just as it does for the KV caches.
+    void back_logits(std::uint32_t rows) {
+        if (!growing || rows == 0) { return; }
+        if (rows > Executor::kMaxLogitRows) {
+            throw std::invalid_argument("Invalid Mistral 5 logit rows");
+        }
+        if (rows <= logits_backed) { return; }
+        const std::size_t bytes = logit_row_bytes() * rows;
+        if (logits_region.mapped(0, bytes)) {
+            logits_backed = rows;
+            return;
+        }
+        cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+        CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+        if (capture == cudaStreamCaptureStatusActive) {
+            throw std::logic_error("Mistral 5: logits must be backed before CUDA Graph capture");
+        }
+        const std::size_t before = logits_region.mapped_bytes();
+        const std::size_t need   = logits_region.unmapped_bytes(0, bytes);
+        const auto apply         = [&] { return logits_region.map(0, bytes, stream); };
+        if (need && delivery) {
+            const std::uint64_t keep = launch_reserve();
+            std::size_t free = 0, total = 0;
+            CUDA_CHECK(cudaMemGetInfo(&free, &total));
+            if (free < need + keep) { (void)delivery->shrink_cache(need + keep - free); }
+        }
+        while (!apply()) {
+            if (!delivery ||
+                delivery->shrink_cache(std::max(need, std::size_t(64) << 20)) == 0) {
+                throw DeviceMemoryExhausted("Mistral 5: no device memory left to back " +
+                                            std::to_string(rows) + " logit rows");
+            }
+        }
+        memory.workspace_bytes += logits_region.mapped_bytes() - before;
+        logits_backed = rows;
     }
 
     // Before a call that writes or reads positions of `s` below `end`: every layer's rows are
@@ -1093,7 +1060,8 @@ struct Core {
         ahead->launch(spans, stream);
     }
 
-    static constexpr std::size_t span_row = 3 * hidden * sizeof(float); // a token's residual
+    static constexpr std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
+    static constexpr std::size_t span_row = aligned(3 * hidden * sizeof(float)); // a token's residual
 
     // The most chunks (kSpanChunks, 4 or 2, within the context) whose residual rows fit beside two
     // whole-layer banks: beside an automatic expert cache in an eighth of its memory, which the
@@ -1106,8 +1074,10 @@ struct Core {
         const std::uint64_t bank = transfer_slot() * held, all = expert_slots() * held;
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        const std::uint64_t base_prompt =
+            growing ? borrowed_bytes(chunk) : std::uint64_t(chunk) * span_row;
         const std::uint64_t fixed = unbacked() + launch_reserve() + (growing ? kKvHeadroom : 0) +
-                                    chunk * span_row + 2 * bank +
+                                    base_prompt + 2 * bank +
                                     options.expert_cache_bytes.value_or(0);
         if (free <= fixed) { return chunk; }
         const std::uint64_t room = free - fixed, cache = options.expert_cache_bytes.value_or(room);
@@ -1129,15 +1099,29 @@ struct Core {
     // routed MLP workspaces of a call of `tokens`. Reuse starts at a stream boundary. The mixer
     // rounds its projections' tokens up to whole spans.
     std::size_t scratch_bytes(std::size_t tokens) const {
-        return tokens * (3 * hidden + latent + routes * (width + latent)) * sizeof(B) +
-               kernels::span_workspace_bytes<G>(1);
+        return aligned(tokens * (3 * hidden + latent + routes * (width + latent)) * sizeof(B) +
+                       kernels::span_workspace_bytes<G>(1));
     }
 
-    // What a prompt call of `n` tokens borrows: its residual rows and, for a chunk wider than
-    // kept_tokens, the chunk's workspace after them.
+    std::size_t score_bytes(int rows) const {
+        return std::size_t(rows) * std::size_t(kernels::index_stride(options.max_context)) *
+               sizeof(unsigned);
+    }
+
+    // Whether the prompt chunk needs the full score rows beside the retained narrow-call rows.
+    bool borrows_scores(std::uint32_t chunk) const {
+        return growing && options.max_context > index_top &&
+               chunk > std::uint32_t(kept_index_rows);
+    }
+
+    // What a prompt call of `n` tokens borrows: its residual rows, for a chunk wider than
+    // kept_tokens its workspace after them, and, for a chunk wider than kept_index_rows, the full
+    // score rows. Every slice starts on a 256-byte boundary.
     std::size_t borrowed_bytes(std::uint32_t n) const {
         const std::uint32_t chunk = std::min(n, options.prefill_chunk);
-        return std::size_t(n) * span_row + (chunk > kept_tokens ? scratch_bytes(chunk) : 0);
+        return aligned(std::size_t(n) * span_row) +
+               (chunk > kept_tokens ? scratch_bytes(chunk) : 0) +
+               (borrows_scores(chunk) ? aligned(score_bytes(index_rows)) : 0);
     }
 
     // Before a prompt call of `n` tokens, beside an elastic expert cache: its borrowed_bytes(), the
@@ -1173,6 +1157,7 @@ struct Core {
         ~Loan() {
             core.span_rows      = nullptr;
             core.prompt_scratch = nullptr;
+            core.prompt_scores  = nullptr;
             try {
                 core.give_back(borrowed);
             } catch (...) {} // a failed wait, under the error that ends the call
@@ -1195,7 +1180,6 @@ struct Core {
     }
 
     // A peer's pair buffers for a call of `n` tokens: the pairs' IDs, up products and grouping.
-    static std::size_t aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
     std::size_t peer_bytes(int n) const {
         const std::size_t pairs = std::size_t(n) * routes;
         return aligned(pairs * sizeof(int)) + aligned(pairs * width * sizeof(B)) +
@@ -1770,8 +1754,9 @@ struct Core {
             linear(l.idx_q, y, a.idx_q, index_q, hidden, n);
         }
         a.out    = tmp;
-        a.scores = static_cast<unsigned*>(scores.p);
+        a.scores = prompt_scores ? prompt_scores : static_cast<unsigned*>(scores.p);
         a.top    = static_cast<int*>(top.p);
+        const int score_rows = prompt_scores ? index_rows : kept_index_rows;
         tmp += attention_width * n;
         // The partial results of a few tokens; a wide call leaves none.
         auto* results =
@@ -1788,10 +1773,10 @@ struct Core {
                     static_cast<int*>(counts.p), static_cast<int*>(list_positions.p)};
                 kernels::attend_sealed<G>(rows, layer_cache(*part.sequence, l.state),
                                           sealed_view(*part.sequence, l.state, m), at, limit,
-                                          index_rows, lists, *sealed_space, m, stream);
+                                          score_rows, lists, *sealed_space, m, stream);
             } else {
                 kernels::attend<G>(rows, layer_cache(*part.sequence, l.state), at, limit,
-                                   index_rows, results, m, stream);
+                                   score_rows, results, m, stream);
             }
         });
         linear(l.out, a.out, y, hidden, attention_width, n);
@@ -2103,6 +2088,7 @@ struct Core {
     // Draft step j of the sequences of `parts`, a row each, whose positions, tokens and
     // probabilities are in row j of their cells; `limit` is the longest context after it.
     void draft_step(Parts parts, int j, int limit) {
+        back_logits(static_cast<std::uint32_t>(parts.size()));
         const int n               = int(parts.size());
         const auto& d   = *model.mtp;
         const auto& l   = d.layer;
@@ -2154,13 +2140,13 @@ struct Core {
             routed_experts(l, down, x, routed, tmp, n);
         }
         kernels::residual_norm<G>(sum, y, routed, d.norm, nullptr, state, n, stream);
-        Tensor head(logits.p, DType::BF16, {vocab, n});
+        Tensor head(logits_address(), DType::BF16, {vocab, n});
         if (d.head) {
             auto scope = head_space->scope();
             ops::linear(Tensor(state, DType::BF16, {hidden, n}), *d.head, head,
                         ops::LinearPolicy::AllowA8, *head_space, stream);
         } else {
-            linear(model.head, state, logits.p, vocab, hidden, n);
+            linear(model.head, state, logits_address(), vocab, hidden, n);
         }
         Tensor token(ids + n, DType::I32, {n}),
             logprob(static_cast<float*>(draft_probs.p) + j * n, DType::FP32, {n});
@@ -2171,6 +2157,7 @@ struct Core {
     // `steps` drafts of each of up to draft_rows() sequences and their probabilities, a sequence's
     // side by side.
     void propose(Indices slots, Tokens anchors, int steps, int* result, float* confidence) {
+        back_logits(static_cast<std::uint32_t>(slots.size()));
         const int n = int(slots.size());
         std::array<Part, kernels::projection_tokens> parts;
         std::vector<int> at(std::size_t(steps) * n);
@@ -2252,6 +2239,7 @@ struct Core {
     // `n` tokens that end at position `limit`; the last `rows` of them leave logits from `first`.
     // Images arrive one chunk at a time (inject()).
     void run(Parts parts, int n, int limit, int rows, int first) {
+        if (rows) { back_logits(static_cast<std::uint32_t>(first + rows)); }
         const int chunk = std::min(n, int(options.prefill_chunk));
         auto* residual  = span_rows ? span_rows : static_cast<float*>(streams.p);
         auto* ids       = static_cast<int*>(tokens.p);
@@ -2379,7 +2367,7 @@ struct Core {
             }
             if (kept) {
                 linear(model.head, x + (outputs - kept) * hidden,
-                       static_cast<B*>(logits.p) + first * vocab, vocab, hidden, kept);
+                       static_cast<B*>(logits_address()) + first * vocab, vocab, hidden, kept);
             }
         }
         if (pending.connection) { connect(residual, {}, n); }
@@ -2401,7 +2389,8 @@ struct Core {
                 cudaMemcpyAsync(position.p, &from, sizeof(int), cudaMemcpyHostToDevice, stream));
             run(std::array{Part{&sequences.front(), 0, n, {}}}, n, from + n, 1, 0);
         } else {
-            CUDA_CHECK(cudaMemsetAsync(scratch.p, 0, n * hidden * sizeof(B), stream));
+            const int rows = std::min(n, int(kept_tokens));
+            CUDA_CHECK(cudaMemsetAsync(scratch.p, 0, rows * hidden * sizeof(B), stream));
             auto* x = static_cast<B*>(scratch.p);
             // The first rows of a dense matrix. One in ggml blocks runs whole, so there it is a
             // matrix of that many rows.
@@ -2411,7 +2400,7 @@ struct Core {
                            return bool(l.compress);
                        })->compress;
             }
-            linear(*one, x, x + n * hidden, latent, hidden, n);
+            linear(*one, x, x + rows * hidden, latent, hidden, rows);
         }
     }
 
@@ -2443,6 +2432,7 @@ struct Core {
             std::any_of(input.begin(), input.end(), [](int id) { return id < 0 || id >= vocab; })) {
             throw std::invalid_argument("Invalid Mistral 5 token, context or logit range");
         }
+        if (rows) { back_logits(first + rows); }
         back(seq, seq.position + std::uint32_t(input.size()));
         DeviceBuffer borrowed;
         Loan loan{*this, borrowed};
@@ -2480,16 +2470,27 @@ struct Core {
             seq.next_image == seq.items.size()) {
             (seq.steered ? graphs[slot].steered : graphs[slot].plain)[n - 1].launch(stream);
         } else {
-            span_rows = static_cast<float*>(borrowed.p);
-            if (borrowed.p && std::min(n, int(options.prefill_chunk)) > int(kept_tokens)) {
-                prompt_scratch = reinterpret_cast<B*>(static_cast<std::byte*>(borrowed.p) +
-                                                      std::size_t(n) * span_row);
+            span_rows      = static_cast<float*>(borrowed.p);
+            prompt_scratch = nullptr;
+            prompt_scores  = nullptr;
+            if (borrowed.p) {
+                auto* at           = static_cast<std::byte*>(borrowed.p);
+                const int chunk    = std::min(n, int(options.prefill_chunk));
+                const std::size_t rows = aligned(std::size_t(n) * span_row);
+                if (chunk > int(kept_tokens)) {
+                    prompt_scratch = reinterpret_cast<B*>(at + rows);
+                }
+                if (borrows_scores(std::uint32_t(chunk))) {
+                    prompt_scores = reinterpret_cast<unsigned*>(
+                        at + rows + (chunk > int(kept_tokens) ? scratch_bytes(chunk) : 0));
+                }
             }
             run(std::array{Part{&seq, 0, n, verifies ? trail(slot) : kernels::Trail{}}}, n,
                 int(seq.position) + n, int(rows), int(first));
-            span_rows      = nullptr;
-            prompt_scratch = nullptr;
         }
+        span_rows      = nullptr;
+        prompt_scratch = nullptr;
+        prompt_scores  = nullptr;
         give_back(borrowed);
         sealed_by(seq, seq.position, std::uint32_t(n));
         seq.position += std::uint32_t(input.size());
@@ -2532,6 +2533,7 @@ struct Core {
                 std::any_of(ids.begin(), ids.end(), [](int id) { return id < 0 || id >= vocab; })) {
                 throw std::invalid_argument("Invalid Mistral 5 token or logit range");
             }
+            back_logits(static_cast<std::uint32_t>(row + n));
             CUDA_CHECK(cudaMemcpyAsync(tokens.p, ids.data(), ids.size_bytes(),
                                        cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(position.p, at.data(), count * sizeof(int),
@@ -2770,6 +2772,9 @@ void Executor::warm_up() {
         p.load_prompt_kernels();
         for (std::uint32_t i = 0; i < options().sequences; ++i) { reset(i); }
         if (options().cuda_graphs) {
+            // Plain, draft and pair captures use at most kGraphTokens logit rows. Back them before
+            // capture so replay never needs to map or shrink the expert cache on the capture stream.
+            p.back_logits(Run::kGraphTokens);
             CUDA_CHECK(ninfer::wait_for_stream(p.stream));
             const auto record = [&](auto&& body) {
                 DecodeGraphDefinition definition;
@@ -2947,6 +2952,7 @@ void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std
 void Executor::score(std::uint32_t slot, Tokens input, std::size_t first, const LogitRows& take) {
     score_chunks(input, std::min(kMaxLogitRows, options().prefill_chunk), {&take, first},
                  [&](Tokens part, std::uint32_t rows) {
+                     if (rows) { (*impl_)([&](auto& p) { p.back_logits(rows); }); }
                      forward(slot, part, rows);
                      return rows ? logits(rows) : Tensor{};
                  });
@@ -2965,6 +2971,7 @@ void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices length
         const auto sealed = s.sealed;
         std::uint32_t row = 0;
         for (auto n : lengths) {
+            p.back_logits(row + 1);
             p.step(slot, input.first(n), 1, row++);
             p.copy(p.branch, s.recurrence);
             if (p.sealed_kv) { p.copy(p.branch_edges, s.edges, s.edges.bytes); }
@@ -2986,6 +2993,7 @@ void Executor::forward_pieces(std::span<const Piece> pieces) {
         std::uint32_t row = 0;
         p.prompting       = true;
         for (const auto& piece : pieces) {
+            if (piece.logits) { p.back_logits(row + 1); }
             p.step(piece.sequence, piece.tokens, piece.logits ? 1 : 0, row);
             row += piece.logits;
         }
@@ -3003,8 +3011,10 @@ Tensor Executor::logits(std::uint32_t rows) const {
     if (!rows || rows > kMaxLogitRows) {
         throw std::invalid_argument("Invalid Mistral 5 logit rows");
     }
-    return (*impl_)(
-        [&](auto& p) { return Tensor(p.logits.p, DType::BF16, {vocab, int(rows)}); });
+    return (*impl_)([&](auto& p) {
+        p.back_logits(rows);
+        return Tensor(p.logits_address(), DType::BF16, {vocab, int(rows)});
+    });
 }
 
 void Executor::draft(Indices slots, Tokens anchors, std::uint32_t steps, std::span<int> drafts,
